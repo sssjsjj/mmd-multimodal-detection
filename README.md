@@ -1,15 +1,18 @@
 # MMD 多模态目标检测（RGB + 红外 + 深度）
 
 三模态融合目标检测的完整工程实现，用于「多模态目标检测」竞赛。
-在 YOLO11 的 7 通道早融合基线上，通过**分组切分、7 通道预训练迁移、训练分辨率提升、跨模型融合**四个环节，
-把验证集 mAP@50-95 从 0.362 提升到 0.414。
+在 YOLO11 的 7 通道早融合基线上，通过**分组切分、7 通道预训练迁移、训练分辨率提升、跨模型 WBF 融合**四个环节，
+把验证集 mAP@50-95 从 0.362 提升到 0.433。
 
 | 版本 | 配置 | mAP50 | mAP50-95 |
 |---|---|---|---|
 | v1 | yolo11n / 60 epoch @ 768 | 0.588 | 0.362 |
 | v2 | yolo11s / 100 epoch @ 768 | 0.624 | 0.389 |
 | v3 | yolo11s / 100 epoch @ 1024 | 0.668 | 0.411 |
-| **v4** | v3 + v2 跨模型融合 | — | **0.414** |
+| v4 | v3 + v2 跨模型 NMS 融合 | — | 0.414 |
+| **v5** | 6 组预测 WBF 融合（IoU 0.80） | 0.675 | **0.433** |
+
+官方测试集实测：v4 → **0.470**（本地 0.414 与官方的系统性偏移约 +0.056）。
 
 > 验证集 604 张 / 4290 框，按场景分组切分。分数口径为 ultralytics 官方 val（COCO mAP@50-95）。
 
@@ -45,15 +48,18 @@ python train_yolo_3modal.py --model yolo11s-7ch.pt --epochs 100 \
     --imgsz 1024 --batch 4 --workers 2 --name s1024-v3 \
     --cos-lr --lr0 0.01 --close-mosaic 15 --patience 40
 
-# 5. 融合推理 + 打包
+# 5. 多尺度 + 多模型推理（每组一个独立输出目录，目录名必须互不相同）
 python tools/predict_multiscale.py --model runs/.../best.pt --source Test1000/visible \
-    --imgsz 896 1152 --conf 0.001 --iou 0.7 --raw-max-det 300 --max-det 100 --out sub_v3
-python tools/fuse_dirs.py --raw "sub_v3/_raw_896/labels,sub_v3/_raw_1152/labels,sub_v2/_raw_1024/labels" \
-    --out submit_v4 --iou 0.7 --max-det 100 --zip
+    --imgsz 1152 --conf 0.001 --iou 0.65 --raw-max-det 300 --max-det 300 --out pred/v3_1152
 
-# 6. 提交前校验（缺文件 / 越界 / 退化框 / 超 100 框）
-python tools/check_submission.py --pred submit_v4/labels --test Test1000/visible \
-    --fix --fixed-dir submit_v4/labels_fixed --zip submit_v4/results.zip
+# 6. WBF 融合（比 NMS 融合高 0.018，IoU 0.80 最优）
+python tools/wbf_fuse.py \
+    --raw "pred/v5m_1152/_raw_1152/labels,pred/v5m_1024/_raw_1024/labels,pred/v3s_1152/_raw_1152/labels,pred/v3s_1024/_raw_1024/labels,pred/v3s_896/_raw_896/labels,pred/v2s_1024/_raw_1024/labels" \
+    --out submit_v5/labels --iou 0.80 --max-det 100
+
+# 7. 提交前校验（缺文件 / 越界 / 退化框 / 超 100 框）
+python tools/check_submission.py --pred submit_v5/labels --test Test1000/visible \
+    --zip submit_v5/results.zip
 ```
 
 ## 四个关键决策
@@ -95,6 +101,28 @@ P2 头多一层 stride-4 输出，只摊薄了每个类的梯度——ball 从 0
 
 同一个模型的多尺度融合是**负收益**：各尺度误差高度相关，NMS 只留下同一个错框的多个副本。
 跨训练尺度（768 训的 v2 + 1024 训的 v3）才互补。
+
+### 5. 融合算法本身比融合哪几个模型重要得多
+
+上面 0.4138 是用**类内 NMS** 融合出来的，这是上一版的天花板。换成 **WBF（加权框融合）** 后，
+同一批预测直接涨到 0.4333：
+
+| 融合方式 | mAP50-95 |
+|---|---|
+| 单模型最强（v5m @1152） | 0.3907 |
+| 类内 NMS 融合（v4） | 0.4138 |
+| WBF IoU=0.65 | 0.4243 |
+| WBF IoU=0.70 | 0.4291 |
+| WBF IoU=0.75 | 0.4316 |
+| **WBF IoU=0.80（v5）** | **0.4333** |
+
+原因：NMS 对每个重叠簇只保留 conf 最高的框，其余全部丢弃——三个模型都看到的目标，
+另外两个模型的定位信息被白扔；而 conf 偏低的模型（这里是 yolo11m）等于没参与。
+WBF 先聚簇再按 conf 加权平均坐标，并把「多个模型都说是这里」转化为置信度加成
+（`conf = 平均conf × min(簇内框数, 模型数) / 模型数`）。
+
+> 结论：做多模型集成时，**默认用 WBF，不要用 NMS**。这一项比换模型（多花 6 小时训 yolo11m）
+> 的收益高一个数量级。
 
 ## 数据集体检结论（Train2000）
 
